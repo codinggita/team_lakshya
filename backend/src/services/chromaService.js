@@ -48,9 +48,12 @@ async function getLocalEmbedder() {
 }
 
 // Generate embeddings based on configuration
-async function generateEmbedding(text, config = {}) {
+// Generate embeddings based on configuration (polymorphic: supports single text string or batch array of strings)
+async function generateEmbedding(input, config = {}) {
   const { provider = 'local', apiKey = '', lmStudioUrl = 'http://localhost:1234/v1', model = '' } = config;
   const resolvedUrl = resolveUrl(lmStudioUrl);
+  const isBatch = Array.isArray(input);
+  const texts = isBatch ? input : [input];
 
   // 1. OpenAI / OpenRouter Embeddings
   if (provider === 'openrouter' && apiKey) {
@@ -62,14 +65,15 @@ async function generateEmbedding(text, config = {}) {
           'Authorization': `Bearer ${apiKey}`
         },
         body: JSON.stringify({
-          input: text,
+          input: texts,
           model: 'openai/text-embedding-3-small' // Fixed: Always use a dedicated embedding model, not the chat model
         })
       });
       if (response.ok) {
         const result = await response.json();
-        if (result.data && result.data[0] && result.data[0].embedding) {
-          return result.data[0].embedding;
+        if (result.data && Array.isArray(result.data)) {
+          const embeddings = result.data.map(item => item.embedding);
+          return isBatch ? embeddings : embeddings[0];
         }
       }
       console.warn('OpenRouter embedding request failed, falling back to local embedder.');
@@ -79,21 +83,22 @@ async function generateEmbedding(text, config = {}) {
   }
 
   // 2. LM Studio Embeddings
-  if (provider === 'lmstudio') {
+  if (provider === 'local' || provider === 'lmstudio') {
     try {
       const url = `${resolvedUrl.replace(/\/$/, '')}/embeddings`;
       const response = await fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({
-          input: text,
+          input: texts,
           model: 'local-model' // Fixed: Use generic local model, not the text LLM model
         })
       });
       if (response.ok) {
         const result = await response.json();
-        if (result.data && result.data[0] && result.data[0].embedding) {
-          return result.data[0].embedding;
+        if (result.data && Array.isArray(result.data)) {
+          const embeddings = result.data.map(item => item.embedding);
+          return isBatch ? embeddings : embeddings[0];
         }
       }
       console.warn('LM Studio embedding request failed, falling back to local embedder.');
@@ -104,8 +109,19 @@ async function generateEmbedding(text, config = {}) {
 
   // 3. Fallback to Local Transformers.js
   const extractor = await getLocalEmbedder();
-  const output = await extractor(text, { pooling: 'mean', normalize: true });
-  return Array.from(output.data);
+  const output = await extractor(texts, { pooling: 'mean', normalize: true });
+  
+  const batchSize = texts.length;
+  const embeddingDim = output.data.length / batchSize;
+  const embeddings = [];
+  
+  for (let i = 0; i < batchSize; i++) {
+    const start = i * embeddingDim;
+    const end = start + embeddingDim;
+    embeddings.push(Array.from(output.data.subarray(start, end)));
+  }
+  
+  return isBatch ? embeddings : embeddings[0];
 }
 
 // Retrieve or create collection in ChromaDB
@@ -132,23 +148,34 @@ const chromaService = {
     const metadatas = [];
     const documents = [];
 
-    for (let i = 0; i < chunks.length; i++) {
-      const chunk = chunks[i];
-      const chunkId = `${metadata.source || 'doc'}_${Date.now()}_${i}_${Math.random().toString(36).substr(2, 5)}`;
+    const BATCH_SIZE = 16; // Process 16 chunks at a time to prevent heap memory exhaustion
+
+    for (let i = 0; i < chunks.length; i += BATCH_SIZE) {
+      const batchChunks = chunks.slice(i, i + BATCH_SIZE);
       
       try {
-        const embedding = await generateEmbedding(chunk, config);
-        ids.push(chunkId);
-        embeddings.push(embedding);
-        metadatas.push({
-          ...metadata,
-          chunkIndex: i,
-          totalChunks: chunks.length,
-          timestamp: new Date().toISOString()
-        });
-        documents.push(chunk);
+        const batchEmbeddings = await generateEmbedding(batchChunks, config);
+        
+        for (let j = 0; j < batchChunks.length; j++) {
+          const chunk = batchChunks[j];
+          const embedding = batchEmbeddings[j];
+          if (!embedding) continue;
+
+          const chunkIndex = i + j;
+          const chunkId = `${metadata.source || 'doc'}_${Date.now()}_${chunkIndex}_${Math.random().toString(36).substr(2, 5)}`;
+          
+          ids.push(chunkId);
+          embeddings.push(embedding);
+          metadatas.push({
+            ...metadata,
+            chunkIndex,
+            totalChunks: chunks.length,
+            timestamp: new Date().toISOString()
+          });
+          documents.push(chunk);
+        }
       } catch (err) {
-        console.error(`Failed to generate embedding for chunk ${i}:`, err);
+        console.error(`Failed to generate embeddings for batch starting at index ${i}:`, err);
       }
     }
 
@@ -160,9 +187,10 @@ const chromaService = {
         documents
       });
       console.log(`Added ${ids.length} chunks to Chroma collection: ${collectionName}`);
+      return { success: true, chunksAdded: ids.length };
     }
 
-    return { success: true, chunksAdded: ids.length };
+    throw new Error('Failed to generate embeddings for any document chunks. Please check if your LM Studio local server is running and embeddings are enabled, or if your OpenRouter cloud connection is active.');
   },
 
   // Query database for semantically similar documents
@@ -209,30 +237,37 @@ const chromaService = {
   // Utility to split text into overlapping chunks
   chunkText(text, chunkSize = 1000, chunkOverlap = 200) {
     if (!text) return [];
+    const safeChunkSize = Math.max(1, chunkSize);
+    const safeChunkOverlap = Math.min(Math.max(0, chunkOverlap), safeChunkSize - 1);
     const chunks = [];
     let index = 0;
 
     while (index < text.length) {
       // Find a clean break point (like a newline or space) near target chunk size
-      let end = index + chunkSize;
+      let end = index + safeChunkSize;
       if (end < text.length) {
         const lastSpace = text.lastIndexOf(' ', end);
         const lastNewline = text.lastIndexOf('\n', end);
         const breakPoint = Math.max(lastSpace, lastNewline);
-        if (breakPoint > index + chunkSize / 2) {
+        if (breakPoint > index + safeChunkSize / 2) {
           end = breakPoint;
         }
       } else {
         end = text.length;
       }
 
-      chunks.push(text.slice(index, end).trim());
-      index = end - chunkOverlap;
-      
-      // Prevent infinite loop if chunkOverlap is >= chunkSize or progress stalls
-      if (index >= end) {
-        index = end;
+      if (end <= index) {
+        end = Math.min(index + safeChunkSize, text.length);
       }
+
+      chunks.push(text.slice(index, end).trim());
+
+      if (end >= text.length) {
+        break;
+      }
+
+      const nextIndex = end - safeChunkOverlap;
+      index = nextIndex > index ? nextIndex : index + 1;
     }
 
     return chunks.filter(c => c.length > 10); // Remove tiny junk chunks
