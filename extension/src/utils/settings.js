@@ -11,7 +11,15 @@ const DEFAULT_SETTINGS = {
   useExternalVoice: false,
   voiceName: 'alloy',
   voiceRate: 1.0,
-  savePdfToDb: false
+  savePdfToDb: false,
+  ytExtractionMode: 'local',
+  assemblyApiKey: '',
+  formProfile: [
+    { key: 'name', value: '' },
+    { key: 'email', value: '' },
+    { key: 'phone', value: '' },
+    { key: 'rollNo', value: '108' }
+  ]
 };
 
 const settings = {

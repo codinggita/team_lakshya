@@ -205,6 +205,22 @@ const api = {
     }
   },
 
+  // --- Non-streaming Chat Response (Accumulates chunks into string) ---
+  async chat(messages, config = {}, activeTabContext = null, fileContext = null, image = null) {
+    let resultText = '';
+    await this.chatStream(
+      messages,
+      config,
+      activeTabContext,
+      fileContext,
+      image,
+      (chunk) => { resultText += chunk; },
+      () => {},
+      (err) => { throw err; }
+    );
+    return resultText;
+  },
+
   // --- Vector store ---
   async clearVectorDb() {
     const res = await fetch(`${BACKEND_URL}/api/vector/clear`, {
@@ -212,6 +228,34 @@ const api = {
       headers: { 'Content-Type': 'application/json' }
     });
     if (!res.ok) throw new Error('Failed to clear vector database');
+    return res.json();
+  },
+
+  // --- Study Mode Generation ---
+  async generateStudyMaterial(type, content, count = 5, config = {}, image = null, url = null) {
+    const res = await fetch(`${BACKEND_URL}/api/study/generate`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ type, content, count, config, image, url })
+    });
+    if (!res.ok) {
+      const err = await res.json();
+      throw new Error(err.error || err.message || 'Failed to generate study material');
+    }
+    return res.json();
+  },
+
+  // --- YouTube video transcript extraction & summarization ---
+  async getYoutubeTranscript(url, config = {}, summarize = false) {
+    const res = await fetch(`${BACKEND_URL}/api/youtube/transcript`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ url, config, summarize })
+    });
+    if (!res.ok) {
+      const err = await res.json();
+      throw new Error(err.error || err.message || 'Failed to retrieve YouTube transcript');
+    }
     return res.json();
   }
 };

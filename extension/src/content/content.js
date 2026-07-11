@@ -53,8 +53,168 @@ chrome.runtime.onMessage.addListener((message, sender, sendResponse) => {
     }
   }
   
+  else if (message.type === 'FILL_FORM') {
+    try {
+      const profileList = message.profile || [];
+      const profileMap = {};
+      profileList.forEach(item => {
+        if (item.key && item.key.trim()) {
+          profileMap[item.key.toLowerCase().trim()] = item.value;
+        }
+      });
+
+      const inputs = document.querySelectorAll('input, select, textarea');
+      let filledCount = 0;
+
+      inputs.forEach(input => {
+        if (input.type === 'hidden' || input.disabled || input.readOnly) return;
+
+        const nameAttr = (input.getAttribute('name') || '').toLowerCase().trim();
+        const idAttr = (input.getAttribute('id') || '').toLowerCase().trim();
+        const placeholderAttr = (input.getAttribute('placeholder') || '').toLowerCase().trim();
+        const labelText = getAssociatedLabelText(input).toLowerCase().trim();
+
+        let matchedValue = null;
+        for (const [key, val] of Object.entries(profileMap)) {
+          const cleanKey = key.toLowerCase().trim();
+          if (!cleanKey) continue;
+
+          if (
+            (nameAttr !== '' && nameAttr.includes(cleanKey)) ||
+            (idAttr !== '' && idAttr.includes(cleanKey)) ||
+            (placeholderAttr !== '' && placeholderAttr.includes(cleanKey)) ||
+            (labelText !== '' && labelText.includes(cleanKey)) ||
+            (nameAttr !== '' && cleanKey.replace(/[^a-z0-9]/g, '').includes(nameAttr.replace(/[^a-z0-9]/g, ''))) ||
+            (nameAttr !== '' && nameAttr.replace(/[^a-z0-9]/g, '').includes(cleanKey.replace(/[^a-z0-9]/g, '')))
+          ) {
+            matchedValue = val;
+            break;
+          }
+        }
+
+        if (matchedValue !== null && matchedValue !== undefined) {
+          input.value = matchedValue;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          input.dispatchEvent(new Event('blur', { bubbles: true }));
+          filledCount++;
+        }
+      });
+
+      sendResponse({ success: true, filledCount });
+    } catch (error) {
+      console.error('LAKSHYA form filling failed:', error);
+      sendResponse({ success: false, error: error.message });
+    }
+  }
+
+  else if (message.type === 'GET_FORM_FIELDS') {
+    try {
+      const inputs = document.querySelectorAll('input, select, textarea');
+      const fields = [];
+
+      inputs.forEach((input, index) => {
+        if (input.type === 'hidden' || input.disabled || input.readOnly) return;
+
+        const nameAttr = input.getAttribute('name') || '';
+        const idAttr = input.getAttribute('id') || '';
+        const placeholderAttr = input.getAttribute('placeholder') || '';
+        const labelText = getAssociatedLabelText(input);
+
+        fields.push({
+          index,
+          id: idAttr,
+          name: nameAttr,
+          placeholder: placeholderAttr,
+          labelText: labelText,
+          type: input.tagName.toLowerCase() === 'textarea' ? 'textarea' : input.type || 'text'
+        });
+      });
+
+      sendResponse({ success: true, fields });
+    } catch (error) {
+      sendResponse({ success: false, error: error.message });
+    }
+  }
+
+  else if (message.type === 'FILL_FORM_VALUES') {
+    try {
+      const fieldValues = message.values || {};
+      const inputs = document.querySelectorAll('input, select, textarea');
+      let filledCount = 0;
+
+      for (const [indexStr, val] of Object.entries(fieldValues)) {
+        const index = parseInt(indexStr);
+        const input = inputs[index];
+        if (input && input.type !== 'hidden' && !input.disabled && !input.readOnly) {
+          input.value = val;
+          input.dispatchEvent(new Event('input', { bubbles: true }));
+          input.dispatchEvent(new Event('change', { bubbles: true }));
+          input.dispatchEvent(new Event('blur', { bubbles: true }));
+          filledCount++;
+        }
+      }
+
+      sendResponse({ success: true, filledCount });
+    } catch (error) {
+      sendResponse({ success: false, error: error.message });
+    }
+  }
+  
   return true; // Keep channel open for async responses
 });
+
+function getAssociatedLabelText(input) {
+  // 1. Check if the input itself has an aria-label
+  const ariaLabel = input.getAttribute('aria-label');
+  if (ariaLabel) return ariaLabel;
+
+  // 2. Check if the input has aria-labelledby
+  const labelledBy = input.getAttribute('aria-labelledby');
+  if (labelledBy) {
+    const ids = labelledBy.split(/\s+/);
+    for (const id of ids) {
+      if (id) {
+        const labelEl = document.getElementById(id);
+        if (labelEl && labelEl.innerText) {
+          return labelEl.innerText;
+        }
+      }
+    }
+  }
+
+  // 3. Search up parent hierarchy for any container with text or labels (Google Forms / Microsoft Forms style)
+  let parent = input.parentElement;
+  for (let i = 0; i < 5 && parent; i++) {
+    const parentAria = parent.getAttribute('aria-label') || parent.getAttribute('data-question-text');
+    if (parentAria) return parentAria;
+
+    // Look for form question title class (Google Forms uses class M7eMe)
+    const questionTitleEl = parent.querySelector('.M7eMe');
+    if (questionTitleEl && questionTitleEl.innerText) {
+      return questionTitleEl.innerText;
+    }
+
+    const labelEl = parent.querySelector('label, [role="heading"]');
+    if (labelEl && labelEl.innerText) return labelEl.innerText;
+
+    parent = parent.parentElement;
+  }
+
+  // 4. Fallback to standard labels
+  if (input.id) {
+    const label = document.querySelector(`label[for="${input.id}"]`);
+    if (label) return label.innerText;
+  }
+  const parentLabel = input.closest('label');
+  if (parentLabel) return parentLabel.innerText;
+
+  const prev = input.previousElementSibling;
+  if (prev && (prev.tagName === 'LABEL' || prev.tagName === 'SPAN')) {
+    return prev.innerText;
+  }
+  return '';
+}
 
 // --- LAKSHYA Floating Action Button (FAB) & Selection Tooltip Injection ---
 
